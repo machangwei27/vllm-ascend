@@ -352,7 +352,10 @@ class BaseDeviceAdaptor:
                 is_prefill_no_cache=is_prefill_no_cache,
             )
 
-        if kwargs.get("block_table") is None:
+        # A2/A3 FIA rejects strided 4-D cache views on the shared-pool path
+        # even when the operator receives a block table. ``contiguous`` is a
+        # no-op for the ordinary contiguous inputs.
+        if kwargs.get("block_table") is None or key.ndim == 4:
             key = key.contiguous()
             value = value.contiguous()
 
@@ -1251,7 +1254,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         is_prefill_no_cache: bool,
         **kwargs,
     ):
-        if kwargs.get("block_table") is None:
+        # Keep the A5 adaptor consistent with the standard adaptor. CANN
+        # rejects strided 4-D cache views in this FIA path on shared-pool
+        # decode.
+        if kwargs.get("block_table") is None or key.ndim == 4:
             key = key.contiguous()
             value = value.contiguous()
 
