@@ -36,6 +36,17 @@ consumer. The default remains read-only for `kv_consumer`; `save_decode_cache`
 alone does not enable consumer writes. Consumer writeback also requires the
 same eager Host mirror and complete-block constraints as producer writeback.
 
+## HiSparse P-to-D handoff
+
+Use `HiSparseConnector` and `AscendUnifiedMemoryPoolConnector` as the only two children. Use `kv_producer` on P and `kv_consumer` on D for the UMBP child. Keep `kv_load_failure_policy="fail"` on D and on its parent connector. Use identical model weights, BF16 layout, block size, `cache_prefix`, hash configuration and automatic namespace on both engines. Use TP=PP=PCP=DCP=1 and distinct local `lookup_rpc_port` values. Do not enable speculative decoding or partial-block hits.
+
+1. Send P the original prompt with `do_remote_decode=true` and a one-token generation limit. P can recompute a missing prefix. The worker must confirm that every transferable group is readable and reserved before the scheduler returns `do_remote_prefill=true`.
+2. Forward the returned transfer parameters unchanged to D with the same prompt. Do not dispatch on `umbp_handoff_failed`, absent confirmation or timeout. The producer holds client-owned leases until `handoff_ttl_s` (default 600 seconds, allowed range 5 to 3600). Send the request within this window. Overlapping requests may share the same lease, so D never releases P's lease.
+3. D reserves the complete blocks before the final prompt token, excluding its local prefix. It acquires its own read leases, imports the Host and Indexer pages, and releases these leases after synchronous copies. The scheduler waits for request-level completion before running the model. A failed lease or GET fails the request instead of recomputing that prefix. The final token and any incomplete tail are ordinary model input, not a fallback for a missing page.
+4. With `enable_consumer_store=true`, D saves newly completed decode blocks. With no handoff metadata, a cold `kv_consumer` still requires the entire eligible prefix to be present. Use P for requests whose complete prefix might be absent.
+
+These are protocol requirements, not hardware validation results. CPU tests use a simulated MemCache backend; verify native lease expiry under eviction pressure, cold restores and model output on the deployment hardware.
+
 ## Evidence from A2
 
 ### Block retrieval and prefix reuse

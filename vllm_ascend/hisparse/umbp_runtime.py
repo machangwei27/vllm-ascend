@@ -44,6 +44,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import (
     KVPoolWorker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import (
     validate_shared_pool,
 )
@@ -51,9 +52,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
 
 def _umbp_store_enabled_for_role(transfer_config, options: dict[str, object]) -> bool:
     """Allow Ascend to opt a consumer into explicit UMBP writeback."""
-    return getattr(transfer_config, "kv_role", None) != "kv_consumer" or bool(
-        options.get("enable_consumer_store", False)
-    )
+    enabled = options.get("enable_consumer_store", False)
+    if type(enabled) is not bool:
+        raise ValueError("enable_consumer_store must be a boolean")
+    return getattr(transfer_config, "kv_role", None) != "kv_consumer" or enabled
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +94,16 @@ class _AscendSchedulerHandle(UMBPSchedulerHandle):
         self.mixed_pages = mixed_pages
         self.prefix = vllm_config.kv_transfer_config.kv_connector_extra_config.get("cache_prefix", "")
         self.client = LookupKeyClient(vllm_config)
+        self._vllm_config = vllm_config
+
+    def hold_handoff(self, keys: Sequence[str]) -> bool:
+        if not self.mixed_pages:
+            raise ValueError("HiSparse handoff requires mixed pages")
+        client = LookupKeyClient(self._vllm_config)
+        try:
+            return client.hold_umbp_keys([_mixed_page_key(self.prefix, key) for key in keys])
+        finally:
+            client.close()
 
     def lookup(self, keys: Sequence[str]) -> Sequence[bool | None]:
         if self.mixed_pages:
@@ -277,6 +289,13 @@ def _mixed_page_key(prefix: str, key: str) -> str:
     return f"hisparse-page-v1:{len(prefix)}:{prefix}:{key}"
 
 
+@dataclass(frozen=True)
+class RejectedHiSparseLoad(BlockLoadBatch):
+    """Report a bad handoff through the same request-level path as a failed GET."""
+
+    reason: str
+
+
 class _HiSparsePageHandle(_AscendWorkerHandle):
     """Execute UMBP plans with the PD bulk worker's registered Host Source and NPU Indexer views."""
 
@@ -300,13 +319,17 @@ class _HiSparsePageHandle(_AscendWorkerHandle):
         ):
             raise ValueError("HiSparse UMBP requires eager stores of complete blocks from live requests")
         mirror = self.vllm_config.attention_config.hisparse_config
-        if _umbp_store_enabled_for_role(transfer, options) and (mirror is None or not mirror.eager_host_mirror):
+        store_enabled = _umbp_store_enabled_for_role(transfer, options)
+        if transfer.kv_role == "kv_consumer":
+            options["save_decode_cache"] = store_enabled
+        if store_enabled and (mirror is None or not mirror.eager_host_mirror):
             raise ValueError("HiSparse UMBP writes require eager_host_mirror for committed Host Source rows")
         if self.vllm_config.speculative_config is not None:
             raise ValueError("HiSparse UMBP does not yet fence deferred speculative Host mirror writes")
         self.prefix = options.get("cache_prefix", "")
         transfer.kv_connector_extra_config = options
         self.pool = KVPoolWorker(self.vllm_config, False, config.kv_cache_config)
+        self.read_leases = MemcacheStoreLayoutIO(self.pool.m_store) if transfer.kv_role == "kv_consumer" else None
         self.lookup_server = None
         self._registered = False
 
@@ -321,12 +344,19 @@ class _HiSparsePageHandle(_AscendWorkerHandle):
     def _run(self, plans, *, writing: bool) -> TransferJobState:
         job = TransferJobState(plans)
         job.start()
+        if isinstance(plans, RejectedHiSparseLoad):
+            job.fail(plans.keys, plans.reason)
+            logger.warning("HiSparse UMBP rejected request %s: %s", plans.request_id, plans.reason)
+            return job
+        read_leases = None if writing else self.read_leases
+        held_keys = ()
         try:
             layout = self.pool._transfer_layout
             assert layout is not None
             db = self.pool.token_database
             groups = self.pool.kv_cache_config.prefix_cacheable_group_ids
             batches = defaultdict(list)
+            plan_bytes = []
             for plan in plans:
                 gid = plan.group_id
                 if gid not in groups:
@@ -337,10 +367,17 @@ class _HiSparsePageHandle(_AscendWorkerHandle):
                     raise ValueError(f"Invalid HiSparse block {plan.block_id} for group {gid}")
                 size = db.get_block_size(gid)
                 addresses, sizes, _ = db.prepare_value(0, size, [], gid, block_id=plan.block_id)
-                if not sizes or any(length <= 0 for length in sizes):
+                if not sizes or len(addresses) != len(sizes) or any(length <= 0 for length in sizes):
                     raise ValueError(f"Empty HiSparse page for group {gid}")
+                plan_bytes.append(sum(sizes))
                 location = MemoryLocation.HOST if host else MemoryLocation.DEVICE
                 batches[location].append((_mixed_page_key(self.prefix, plan.key), addresses, sizes))
+            job.plan_bytes = tuple(plan_bytes)
+            if batches and read_leases is not None:
+                self.pool.ensure_store_initialized()
+                keys = tuple(dict.fromkeys(key for batch in batches.values() for key, _, _ in batch))
+                read_leases.hold_keys(keys, read_leases.lease_ttl_ms)
+                held_keys = keys
             if batches and writing:
                 # The indexer and host mirror may be produced on different NPU streams.
                 torch.npu.synchronize()
@@ -358,6 +395,9 @@ class _HiSparsePageHandle(_AscendWorkerHandle):
         except Exception as exc:
             job.fail([p.key for p in plans], str(exc))
             logger.exception("HiSparse UMBP whole-page transfer failed")
+        finally:
+            if held_keys and read_leases is not None:
+                read_leases.release_keys(held_keys)
         return job
 
 

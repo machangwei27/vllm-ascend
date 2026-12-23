@@ -31,6 +31,7 @@ SHARED_MTP_LOOKUP_MSG = b"shared_mtp_lookup"
 
 DESCRIBE_SHARED_GROUPS_MSG = b"ascend_shared_groups_v1"
 UMBP_REGISTERED_KEYS_MSG = b"ascend_umbp_registered_keys_v1"
+UMBP_HANDOFF_MSG = b"ascend_umbp_handoff_v1"
 UMBP_KEYS_LOOKUP_MSG = b"ascend_umbp_keys_v1"
 
 
@@ -40,7 +41,7 @@ def _mixed_page_component(key: str) -> tuple[str, int] | None:
         return None
     group_part, digest = key.rsplit(":", 1)
     marker = group_part.rfind(":g")
-    if marker < 0:
+    if marker < 0 or not digest:
         return None
     try:
         group_id = int(group_part[marker + 2 :])
@@ -49,28 +50,38 @@ def _mixed_page_component(key: str) -> tuple[str, int] | None:
     return f"{group_part[:marker]}:{digest}", group_id
 
 
-def _require_complete_mixed_pages(
-    keys: list[str], readable: list[bool], group_ids: tuple[int, ...]
-) -> list[bool]:
+def _require_complete_mixed_pages(keys: list[str], readable: list[bool], group_ids: tuple[int, ...]) -> list[bool]:
     """Reject every component when one logical mixed page is incomplete."""
-    if len(keys) != len(readable) or not keys or any(_mixed_page_component(key) is None for key in keys):
-        return readable
+    if len(keys) != len(readable):
+        return [False] * len(keys)
     components: dict[str, list[tuple[int, int]]] = {}
     for index, key in enumerate(keys):
         identity = _mixed_page_component(key)
-        assert identity is not None
+        if identity is None:
+            return [False] * len(keys)
         page, group_id = identity
         components.setdefault(page, []).append((group_id, index))
     required = set(group_ids)
     result = list(readable)
     for entries in components.values():
-        complete = required == {group_id for group_id, _ in entries} and all(
-            result[index] for _, index in entries
-        )
+        complete = required == {group_id for group_id, _ in entries} and all(result[index] for _, index in entries)
         if not complete:
             for _, index in entries:
                 result[index] = False
     return result
+
+
+def _hold_mixed_pages(worker, keys: list[str], ttl_ms: int) -> None:
+    """Keep producer leases until TTL: overlapping handoffs can share a client/key lease."""
+    if not keys or len(set(keys)) != len(keys):
+        raise ValueError("Expected unique HiSparse handoff keys")
+    backend = worker.m_store
+    groups = tuple(worker.kv_cache_config.prefix_cacheable_group_ids)
+    if not all(_require_complete_mixed_pages(keys, backend.batch_is_readable(keys), groups)):
+        raise RuntimeError("HiSparse handoff has unpublished pages")
+    statuses = backend.soft_pin_add(keys, ttl_ms)
+    if len(statuses) != len(keys) or any(statuses):
+        raise RuntimeError("HiSparse handoff lease acquisition failed")
 
 
 def validate_shared_groups(description, group_count):
@@ -182,6 +193,17 @@ class LookupKeyClient:
         self.socket.send(RESET_MSG)
         resp = self.socket.recv()
         return bytes(resp) == RESP_OK
+
+    def hold_umbp_keys(self, keys: list[str]) -> bool:
+        if self._closed:
+            return False
+        try:
+            self.socket.send_multipart([UMBP_HANDOFF_MSG, *self.encoder.encode(keys)])
+            return self.socket.recv() == RESP_OK
+        except zmq.ZMQError:
+            logger.exception("HiSparse handoff confirmation failed")
+            self.close()
+            return False
 
     def describe_shared_groups(self, group_count, *, store_tp: int | None = None):
         if self._closed:
@@ -311,6 +333,15 @@ class LookupKeyServer:
                                 else shared.describe_groups()
                             )
                             response = [json.dumps(groups).encode()]
+                        elif msg_type == UMBP_HANDOFF_MSG:
+                            transfer = vllm_config.kv_transfer_config
+                            if transfer.kv_role != "kv_producer":
+                                raise ValueError("Only HiSparse producers can reserve handoff pages")
+                            ttl_s = transfer.kv_connector_extra_config.get("handoff_ttl_s", 600)
+                            if type(ttl_s) not in (int, float) or not 5 <= ttl_s <= 3600:
+                                raise ValueError("HiSparse handoff_ttl_s must be between 5 and 3600 seconds")
+                            _hold_mixed_pages(self.pool_worker, self.decoder.decode(all_frames[1:]), int(ttl_s * 1000))
+                            response = [RESP_OK]
                         elif msg_type == UMBP_REGISTERED_KEYS_MSG:
                             keys = self.decoder.decode(all_frames[1:])
                             readable = self.pool_worker.m_store.batch_is_readable(keys)

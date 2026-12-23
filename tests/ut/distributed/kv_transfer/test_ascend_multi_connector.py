@@ -133,10 +133,12 @@ def test_ordinary_store_connector_creation(store_name):
 
 
 @pytest.mark.parametrize("source_first", [True, False])
-def test_hisparse_source_outlives_store_receive(source_first):
+@pytest.mark.parametrize("store_name", ["AscendStoreConnector", "AscendUnifiedMemoryPoolConnector"])
+def test_hisparse_source_outlives_store_receive(source_first, store_name):
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import KVPoolWorker
 
     config = _hisparse_store_multi_config()
+    config.kv_transfer_config.kv_connector_extra_config["connectors"][1]["kv_connector"] = store_name
     if not source_first:
         config.kv_transfer_config.kv_connector_extra_config["connectors"].reverse()
     get_entered = Event()
@@ -175,6 +177,18 @@ def test_hisparse_source_outlives_store_receive(source_first):
     finally:
         release_get.set()
         receiver.join(timeout=5)
+
+
+def test_hisparse_umbp_rejects_parent_recompute_policy():
+    config = _hisparse_store_multi_config()
+    transfer = config.kv_transfer_config
+    transfer.kv_load_failure_policy = "recompute"
+    transfer.kv_connector_extra_config["connectors"][1] = {
+        "kv_connector": "AscendUnifiedMemoryPoolConnector",
+        "kv_role": "kv_consumer",
+    }
+    with pytest.raises(ValueError, match="kv_load_failure_policy"):
+        AscendMultiConnector(config, KVConnectorRole.SCHEDULER, None)
 
 
 def test_hisparse_source_stays_live_if_store_shutdown_fails():

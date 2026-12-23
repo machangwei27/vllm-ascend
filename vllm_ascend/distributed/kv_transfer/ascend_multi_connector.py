@@ -136,6 +136,17 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
         self._hisparse_store_shutdown_order: tuple[int, int] | None = None
+        if {"HiSparseConnector", "AscendUnifiedMemoryPoolConnector"} <= names:
+            if len(children) != 2:
+                raise ValueError("HiSparse UMBP requires exactly one HiSparse and one UMBP connector")
+            child_names = [child["kv_connector"] for child in children]
+            store_index = child_names.index("AscendUnifiedMemoryPoolConnector")
+            store_role = children[store_index].get("kv_role")
+            if transfer.kv_role == "kv_consumer" and store_role != "kv_consumer":
+                raise ValueError("HiSparse UMBP decode requires a kv_consumer store")
+            if store_role == "kv_consumer" and transfer.kv_load_failure_policy != "fail":
+                raise ValueError("HiSparse UMBP consumers require kv_load_failure_policy='fail' on MultiConnector")
+            self._hisparse_store_shutdown_order = (store_index, child_names.index("HiSparseConnector"))
         if colocated_pair <= names:
             # Both children share the local Host Source and Indexer import path.
             # Reject other transfer topologies before creating any child.

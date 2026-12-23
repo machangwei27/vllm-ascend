@@ -24,6 +24,31 @@ def _config():
 
 
 class TestBoundedLookup(unittest.TestCase):
+    def test_hisparse_handoff_confirms_leases_over_ipc(self):
+        config = _config()
+        config.kv_transfer_config.kv_role = "kv_producer"
+        config.kv_transfer_config.kv_connector_extra_config["handoff_ttl_s"] = 5
+        worker = MagicMock()
+        worker.kv_cache_config.prefix_cacheable_group_ids = (0, 1)
+        worker.m_store.batch_is_readable.return_value = [True, True]
+        worker.m_store.soft_pin_add.side_effect = [[0, -1], [0, 0]]
+        keys = [f"hisparse-page-v1:5:epoch:base:g{group}:aaa" for group in (0, 1)]
+        with (
+            tempfile.TemporaryDirectory(prefix="kv-handoff-") as rpc_dir,
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key.envs.VLLM_RPC_BASE_PATH", rpc_dir
+            ),
+        ):
+            server = LookupKeyServer(worker, config)
+            client = LookupKeyClient(config)
+            try:
+                self.assertFalse(client.hold_umbp_keys(keys))
+                self.assertTrue(client.hold_umbp_keys(keys))
+                worker.m_store.soft_pin_add.assert_called_with(keys, 5000)
+            finally:
+                client.close()
+                server.close()
+
     def test_bounded_lookup_requires_all_replicas(self):
         """Exercise client, server, worker and managers with only store I/O faked."""
         for ranks in (1, 2, 4):
