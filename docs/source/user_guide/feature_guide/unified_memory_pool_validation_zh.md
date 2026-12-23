@@ -66,6 +66,11 @@ PR 链接为 [vllm-ascend#27289](https://github.com/vllm-project/vllm-ascend/pul
 - 首版 decode D2H 仍按完整 block 写回，符合本次穿刺阶段的目标。
 - `vllm_ascend/hisparse/umbp_worker.py` 处理 Ascend `(K, V)` tuple cache 的 worker 侧布局适配，避免扩大 vLLM 通用 UMBP 改动范围。
 
+如果需要让 D 侧显式写回统一内存池，可在 Ascend UMBP consumer 的
+`kv_connector_extra_config` 中设置 `enable_consumer_store=true`。`kv_consumer`
+默认仍是只读模式，单独设置 `save_decode_cache` 不会打开 consumer 写回。
+consumer 写回同样要求开启 eager Host mirror，并且只发布完整 block。
+
 ## DeepSeek 稀疏注意力长效验证
 
 长效模型脚本位于 `tools/deepseek_hisparse_unified_pool_soak.py`。它使用两层随机权重 `DeepseekV32Config` 模型和 `load_format="dummy"`，保留 `DeepseekV32ForCausalLM`、sparse MLA、DeepSeek indexer、`ASCEND_HISPARSE_INDEXER`、`ASCEND_SFA` 和 `HiSparseConnector`。

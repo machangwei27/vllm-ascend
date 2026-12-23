@@ -669,15 +669,28 @@ class MemcacheBackend(Backend):
         return self.store.batch_alloc(keys, sizes, 1, lease_ttl_ms)
 
     def soft_pin_add(self, keys: list[str], ttl_ms: int) -> list[int]:
-        """Temporary mock until the native soft-pin API is generally available.
-
-        No eviction protection is provided; validation requires a non-full pool.
-        """
-        return [0] * len(keys)
+        """Acquire native MemCache read leases for a PD handoff."""
+        if not keys:
+            return []
+        self.ensure_initialized()
+        assert self.store is not None
+        statuses = self.store.batch_add_lease(keys, ttl_ms)
+        if statuses is None or len(statuses) != len(keys):
+            raise RuntimeError("MemCache returned an incomplete handoff lease response")
+        return [int(status) for status in statuses]
 
     def soft_pin_dec(self, keys: list[str]) -> list[int]:
-        """Match the mocked add without calling the native soft-pin API."""
-        return [0] * len(keys)
+        """Release native MemCache read leases for a completed PD handoff."""
+        if not keys:
+            return []
+        self.ensure_initialized()
+        assert self.store is not None
+        status = self.store.batch_remove_lease(keys)
+        if isinstance(status, (list, tuple)):
+            if len(status) != len(keys):
+                raise RuntimeError("MemCache returned an incomplete handoff lease release response")
+            return [int(value) for value in status]
+        return [int(status)] * len(keys)
 
     def batch_add_lease(self, keys: list[str], lease_ttl_ms: int = 0) -> list[int]:
         assert self.store is not None

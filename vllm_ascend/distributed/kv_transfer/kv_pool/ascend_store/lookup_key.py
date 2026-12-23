@@ -34,6 +34,45 @@ UMBP_REGISTERED_KEYS_MSG = b"ascend_umbp_registered_keys_v1"
 UMBP_KEYS_LOOKUP_MSG = b"ascend_umbp_keys_v1"
 
 
+def _mixed_page_component(key: str) -> tuple[str, int] | None:
+    """Return a mixed-page identity without its cache-group suffix."""
+    if not key.startswith("hisparse-page-v1:"):
+        return None
+    group_part, digest = key.rsplit(":", 1)
+    marker = group_part.rfind(":g")
+    if marker < 0:
+        return None
+    try:
+        group_id = int(group_part[marker + 2 :])
+    except ValueError:
+        return None
+    return f"{group_part[:marker]}:{digest}", group_id
+
+
+def _require_complete_mixed_pages(
+    keys: list[str], readable: list[bool], group_ids: tuple[int, ...]
+) -> list[bool]:
+    """Reject every component when one logical mixed page is incomplete."""
+    if len(keys) != len(readable) or not keys or any(_mixed_page_component(key) is None for key in keys):
+        return readable
+    components: dict[str, list[tuple[int, int]]] = {}
+    for index, key in enumerate(keys):
+        identity = _mixed_page_component(key)
+        assert identity is not None
+        page, group_id = identity
+        components.setdefault(page, []).append((group_id, index))
+    required = set(group_ids)
+    result = list(readable)
+    for entries in components.values():
+        complete = required == {group_id for group_id, _ in entries} and all(
+            result[index] for _, index in entries
+        )
+        if not complete:
+            for _, index in entries:
+                result[index] = False
+    return result
+
+
 def validate_shared_groups(description, group_count):
     """Validate worker-owned group IDs against the scheduler's allocation."""
     if not isinstance(description, dict) or description.get("version") != 1:
@@ -274,7 +313,9 @@ class LookupKeyServer:
                             response = [json.dumps(groups).encode()]
                         elif msg_type == UMBP_REGISTERED_KEYS_MSG:
                             keys = self.decoder.decode(all_frames[1:])
-                            response = self.encoder.encode(self.pool_worker.m_store.batch_is_readable(keys))
+                            readable = self.pool_worker.m_store.batch_is_readable(keys)
+                            group_ids = tuple(self.pool_worker.kv_cache_config.prefix_cacheable_group_ids)
+                            response = self.encoder.encode(_require_complete_mixed_pages(keys, readable, group_ids))
                         elif msg_type == UMBP_KEYS_LOOKUP_MSG:
                             entries = self.decoder.decode(all_frames[1:])
                             shared = self.pool_worker.shared_pool

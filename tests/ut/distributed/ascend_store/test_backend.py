@@ -2139,6 +2139,16 @@ class TestMemcacheBackendMethods(unittest.TestCase):
         self.assertEqual(b.batch_write_finish(["k1"], [0]), [0])
         b.store.batch_write_finish.assert_called_once_with(["k1"], [0])
 
+    def test_soft_pin_uses_memcache_leases(self):
+        b = self._make_backend()
+        b.store.batch_add_lease.return_value = [0, -7]
+        b.store.batch_remove_lease.return_value = 0
+
+        self.assertEqual(b.soft_pin_add(["k1", "k2"], 60000), [0, -7])
+        self.assertEqual(b.soft_pin_dec(["k1", "k2"]), [0, 0])
+        b.store.batch_add_lease.assert_called_once_with(["k1", "k2"], 60000)
+        b.store.batch_remove_lease.assert_called_once_with(["k1", "k2"])
+
     def test_get(self):
         b = self._make_backend()
         b.store.batch_get_into_layers.return_value = [0]

@@ -35,6 +35,24 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
+class HiSparseUMBPStoreConnectorScheduler(UMBPStoreConnectorScheduler):
+    """Ascend policy for the generic UMBP scheduler.
+
+    Upstream keeps ``kv_consumer`` read-only by default. Ascend's unified
+    pool can opt in to D-side writeback without changing that generic policy.
+    """
+
+    def __init__(self, vllm_config, *args, **kwargs):
+        super().__init__(vllm_config, *args, **kwargs)
+        options = dict(vllm_config.kv_transfer_config.kv_connector_extra_config)
+        if (
+            getattr(vllm_config.kv_transfer_config, "kv_role", None) == "kv_consumer"
+            and options.get("enable_consumer_store", False)
+        ):
+            self.store_enabled = True
+            self.lazy_offload = False
+
+
 class HiSparseUnifiedMemoryPoolConnector(UMBPStoreConnector):
     """Reuse the generic UMBP lifecycle with HiSparse-owned Ascend setup."""
 
@@ -66,7 +84,9 @@ class HiSparseUnifiedMemoryPoolConnector(UMBPStoreConnector):
         self.connector_scheduler: UMBPStoreConnectorScheduler | None = None
         self.connector_worker: HiSparseUMBPStoreConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
-            self.connector_scheduler = UMBPStoreConnectorScheduler(vllm_config, kv_cache_config, None, None, topology)
+            self.connector_scheduler = HiSparseUMBPStoreConnectorScheduler(
+                vllm_config, kv_cache_config, None, None, topology
+            )
             namespace = UMBPNamespace.configured(vllm_config)
             if namespace is not None:
                 self._bind_scheduler_namespace(namespace)

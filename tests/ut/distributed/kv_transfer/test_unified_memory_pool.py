@@ -4,6 +4,11 @@ import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import BlockTransferPlan, TransferJobStatus
 
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.lookup_key import _require_complete_mixed_pages
+from vllm_ascend.hisparse.umbp_connector import (
+    HiSparseUMBPStoreConnectorScheduler,
+    _umbp_store_enabled_for_role,
+)
 from vllm_ascend.hisparse.umbp_runtime import _HiSparsePageHandle
 from vllm_ascend.hisparse.unified_memory_pool import (
     RetrievalGranularity,
@@ -62,10 +67,72 @@ def test_recycled_block_invalidates_old_key_and_can_be_reactivated():
 
     pool.activate_blocks([1])
     assert pool.bind_block("new-prefix", 1) == 1
-    assert pool.lookup_tensor_rows("indexer", [1], [0])[0].block_id == 1
+    address = pool.lookup_tensor_rows("indexer", [1], [0])[0]
+    assert address.block_id == 1
+    assert address.generation == 1
 
 
-@pytest.mark.parametrize("host_block,device_result", [(3, [0]), (2, [-1]), (2, [])])
+def test_block_zero_is_a_valid_unified_pool_slot():
+    pool = UnifiedMemoryPool(2)
+    cache = torch.empty((4, 4), dtype=torch.float32)
+    pool.register_tensor("indexer", cache, rows_per_block=2)
+
+    pool.bind_block("zero", 0)
+
+    assert pool.lookup_tensor_rows("indexer", [0], [1])[0].block_id == 0
+
+
+@pytest.mark.parametrize(
+    "role,options,expected",
+    [
+        ("kv_producer", {}, True),
+        ("kv_consumer", {}, False),
+        ("kv_consumer", {"enable_consumer_store": True}, True),
+    ],
+)
+def test_hisparse_consumer_store_is_explicit(role, options, expected):
+    transfer = type("Transfer", (), {"kv_role": role})()
+    assert _umbp_store_enabled_for_role(transfer, options) is expected
+
+
+def test_hisparse_scheduler_enables_explicit_consumer_writeback(monkeypatch):
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import UMBPStoreConnectorScheduler
+
+    def fake_init(self, vllm_config, *args, **kwargs):
+        self.store_enabled = False
+        self.lazy_offload = True
+
+    monkeypatch.setattr(UMBPStoreConnectorScheduler, "__init__", fake_init)
+    config = type(
+        "Config",
+        (),
+        {
+            "kv_transfer_config": type(
+                "Transfer",
+                (),
+                {"kv_role": "kv_consumer", "kv_connector_extra_config": {"enable_consumer_store": True}},
+            )()
+        },
+    )()
+
+    scheduler = HiSparseUMBPStoreConnectorScheduler(config)
+
+    assert scheduler.store_enabled
+    assert scheduler.lazy_offload is False
+
+
+def test_mixed_page_lookup_rejects_partial_logical_pages():
+    keys = [
+        "hisparse-page-v1:5:epoch:base:g0:aaa",
+        "hisparse-page-v1:5:epoch:base:g1:aaa",
+        "hisparse-page-v1:5:epoch:base:g0:bbb",
+        "hisparse-page-v1:5:epoch:base:g1:bbb",
+    ]
+
+    assert _require_complete_mixed_pages(keys, [True, False, True, True], (0, 1)) == [False, False, True, True]
+
+
+@pytest.mark.parametrize("host_block,device_result", [(0, [0]), (3, [0]), (2, [-1]), (2, [])])
 def test_failed_mixed_page_load_does_not_complete(host_block, device_result):
     handle = object.__new__(_HiSparsePageHandle)
     handle.prefix = "epoch"

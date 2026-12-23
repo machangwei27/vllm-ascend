@@ -30,6 +30,7 @@ class TensorRowAddress:
     row: int
     address: int
     size_bytes: int
+    generation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +51,7 @@ class UnifiedMemoryPool:
         self._block_ids: dict[str, int] = {}
         self._block_keys: dict[int, str] = {}
         self._invalidated_blocks: set[int] = set()
+        self._generations = [0] * num_blocks
         self._tensors: dict[str, _TensorLayout] = {}
 
     def bind_block(self, key: str, block_id: int | None = None) -> int:
@@ -92,6 +94,8 @@ class UnifiedMemoryPool:
         """Mark recycled block slots usable after their new contents arrive."""
         for block_id in block_ids:
             self._validate_block_id(block_id)
+            if block_id in self._invalidated_blocks:
+                self._generations[block_id] += 1
             self._invalidated_blocks.discard(block_id)
 
     def invalidate_blocks(self, block_ids: Iterable[int]) -> None:
@@ -160,6 +164,7 @@ class UnifiedMemoryPool:
                     row=row,
                     address=base + physical_row * layout.row_stride_bytes,
                     size_bytes=layout.row_bytes,
+                    generation=self._generations[block_id],
                 )
             )
         return tuple(result)

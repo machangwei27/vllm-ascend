@@ -30,6 +30,12 @@ contents. The Ascend connector, runtime adapter, tuple-cache worker, and
 unified pool index are registered from `vllm_ascend.hisparse`. This keeps the
 experimental pool behavior within the HiSparse integration boundary.
 
+For an explicit D-side writeback, set
+`kv_connector_extra_config.enable_consumer_store=true` on the Ascend UMBP
+consumer. The default remains read-only for `kv_consumer`; `save_decode_cache`
+alone does not enable consumer writes. Consumer writeback also requires the
+same eager Host mirror and complete-block constraints as producer writeback.
+
 ## Evidence from A2
 
 ### Block retrieval and prefix reuse

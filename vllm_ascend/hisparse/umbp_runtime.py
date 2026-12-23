@@ -49,6 +49,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer im
 )
 
 
+def _umbp_store_enabled_for_role(transfer_config, options: dict[str, object]) -> bool:
+    """Allow Ascend to opt a consumer into explicit UMBP writeback."""
+    return getattr(transfer_config, "kv_role", None) != "kv_consumer" or bool(
+        options.get("enable_consumer_store", False)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HiSparseUMBRuntimeConfig:
     """Configuration kept inside the Ascend HiSparse integration boundary."""
@@ -293,7 +300,7 @@ class _HiSparsePageHandle(_AscendWorkerHandle):
         ):
             raise ValueError("HiSparse UMBP requires eager stores of complete blocks from live requests")
         mirror = self.vllm_config.attention_config.hisparse_config
-        if transfer.kv_role != "kv_consumer" and (mirror is None or not mirror.eager_host_mirror):
+        if _umbp_store_enabled_for_role(transfer, options) and (mirror is None or not mirror.eager_host_mirror):
             raise ValueError("HiSparse UMBP writes require eager_host_mirror for committed Host Source rows")
         if self.vllm_config.speculative_config is not None:
             raise ValueError("HiSparse UMBP does not yet fence deferred speculative Host mirror writes")
@@ -326,7 +333,7 @@ class _HiSparsePageHandle(_AscendWorkerHandle):
                     raise ValueError(f"HiSparse UMBP group {gid} has no transferable prefix pages")
                 host = gid in layout.host_memory_group_ids
                 capacity = layout.host_num_blocks if host else self.pool.num_blocks
-                if not 0 < plan.block_id < capacity:
+                if not 0 <= plan.block_id < capacity:
                     raise ValueError(f"Invalid HiSparse block {plan.block_id} for group {gid}")
                 size = db.get_block_size(gid)
                 addresses, sizes, _ = db.prepare_value(0, size, [], gid, block_id=plan.block_id)
